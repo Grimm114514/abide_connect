@@ -1,0 +1,168 @@
+\documentclass[UTF8,a4paper,12pt]{ctexart}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{setspace}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{enumitem}
+\hypersetup{colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue}
+\setstretch{1.35}
+\setlength{\parindent}{2em}
+\setlength{\parskip}{0.25em}
+\title{基于 ABIDE 多站点静息态功能连接的自闭症分类研究\\实验报告}
+\author{姓名：张宗桪\quad 学号：2023K8009991013}
+\date{脑网络组基础与应用课程}
+\begin{document}
+\maketitle
+\begin{abstract}
+自闭症谱系障碍（autism spectrum disorder，ASD）具有显著的临床与神经生物学异质性。静息态功能磁共振成像（resting-state functional magnetic resonance imaging，rs-fMRI）提供了刻画脑区间功能耦合的手段，但跨扫描站点的采集差异会影响模型泛化。本实验使用 Autism Brain Imaging Data Exchange I（ABIDE I）预处理数据，以 CC200 脑区时间序列构建受试者级功能连接图，比较协变量逻辑回归、功能连接与协变量逻辑回归以及有符号图卷积网络（graph convolutional network，GCN）。分析包含 871 名受试者和 20 个站点，采用留一站点交叉验证评估跨站点分类。折外汇总结果显示，功能连接加协变量逻辑回归的 AUROC 为 0.736、平衡准确率为 0.682，高于仅使用协变量的基线（0.578、0.548）及有符号 GCN（0.533、0.523）。结果提示在本数据与验证方案下，向量化连接特征提供了分类信息，但当前 GCN 未能将图结构优势转化为更好的跨站点预测。本文报告数据处理、图构建、模型比较、统计评价与结果局限，并将结论限定于群体层面的公开数据预测，不作个体诊断或因果解释。
+\end{abstract}
+\noindent\textbf{关键词：}自闭症谱系障碍；脑功能连接；ABIDE；图卷积网络；留一站点交叉验证
+
+\section{研究背景与问题}
+
+自闭症谱系障碍是一类以社会沟通与互动困难、受限或重复行为为主要特征的神经发育障碍。其行为表现、发育轨迹和共病情况差异较大，因而研究者持续探索可重复的脑网络特征，以增进对神经生物学异质性的理解。现有影像研究尚未建立可用于个体诊断的稳定脑成像标志物，机器学习分析更适合作为群体研究工具，而不应取代临床诊断[1,2]。
+
+静息态 fMRI 测量自发血氧水平依赖信号。若两个脑区的低频信号随时间共同变化，二者可被描述为具有功能连接。将脑区视为节点、连接强度视为边，可以把功能连接矩阵表示为脑网络[4]。网络科学为刻画节点、连接和整体拓扑提供了统一语言，也允许以图学习模型处理非欧几里得结构。另一方面，Pearson 相关矩阵也可以展平为特征向量，使用传统分类器建立脑连接组预测模型。
+
+ABIDE 汇集了多个研究中心采集的 ASD 与典型发育对照影像和表型资料，是多站点自闭症神经影像研究的重要公开资源[1,2]。ABIDE 相关研究显示，基于静息态连接的分类结果受预处理、样本构成、特征选择和验证策略影响[3,7]。特别是随机拆分受试者可能让训练集和测试集共享站点及扫描环境，从而高估新站点迁移能力。留一站点验证将完整站点留作测试，更直接地检验模型面对未见采集环境时的泛化能力，但也使各折样本量和类别比例不同，且性能可能被少数大站点主导。
+
+本实验关注两个问题。第一，在年龄、性别和平均帧位移等协变量之外，功能连接特征是否能改善 ASD 与典型发育对照组分类。第二，使用有符号加权脑网络结构的 GCN 是否比基于 Fisher z 连接特征的逻辑回归更适合跨站点分类。研究将分类性能作为主要终点，不将预测差异解释为因果机制或个体层面的诊断依据。
+
+\section{材料与方法}
+
+\subsection{数据来源与样本}
+
+数据来自 ABIDE I 的 Preprocessed Connectomes Project（PCP）数据，通过 Nilearn 接口获取质量控制后的 CC200 脑区时间序列及表型信息。使用 CPAC 预处理流程，开启带通滤波，关闭全局信号回归，并启用质量控制筛选。筛选后进一步要求诊断标签、站点、年龄、性别、平均帧位移以及有效的 200 脑区时间序列均可用。数据清单显示最终分析样本为 871 人，分布于 20 个站点，包括 ASD 403 人和典型发育对照 468 人。分析标签将原始 \texttt{DX\_GROUP}=1 编码为 ASD（1），\texttt{DX\_GROUP}=2 编码为对照（0）。各站点样本数为 11 至 172 人，站点构成不均衡。样本汇总见表 \ref{tab:sample}。
+
+\begin{table}[H]
+\centering
+\caption{总体样本及站点分布概况}
+\label{tab:sample}
+\begin{tabular}{ll}
+\toprule
+项目 & 数值 \\
+\midrule
+受试者总数 & 871 \\
+扫描站点数 & 20 \\
+ASD & 403 \\
+典型发育对照 & 468 \\
+站点样本量范围 & 11--172 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{功能连接图与特征}
+
+每位受试者的输入为时间点乘以 200 个 CC200 ROI 的 BOLD 时间序列矩阵。对任意脑区对 $i,j$ 计算 Pearson 相关系数 $r_{ij}$，得到 $200\times200$ 对称相关矩阵。相关系数保留正负号。GCN 使用稀疏化的图输入，对每个节点保留绝对相关强度最高的 20 条边，并对称化连接；正连接和负连接分别写入两个加权邻接矩阵。节点特征包括时间序列的均值、标准差、平均绝对信号、偏度和超额峰度，共 5 维。受试者级协变量包含年龄、性别二元编码及平均帧位移。头动可在静息态连接估计中引入系统性相关，因此将平均帧位移纳入协变量，并在讨论中保留这一限制[5,6]。
+
+传统功能连接模型使用全相关矩阵的上三角连接，先作 Fisher $z$ 变换 $z=\operatorname{arctanh}(r)$，再与协变量拼接为输入。Fisher 变换用于改善相关系数的抽样分布性质，但不意味着每条连接都满足独立观测假设。脑区数为 200 时，上三角连接数为 $200\times199/2=19{,}900$，明显高于受试者数量，因此正则化和严格的训练测试隔离尤为重要。
+
+\subsection{模型设置}
+
+比较三类模型。模型 A 为仅含年龄、性别和平均帧位移的逻辑回归，用于衡量协变量信息所能提供的基线表现。模型 B 将 Fisher z 连接特征与相同协变量拼接，采用 L2 正则化逻辑回归，以评估传统连接组特征在协变量基础上的增量分类表现。逻辑回归使用类别权重缓解类别数差异，并在每个训练折上拟合标准化参数。
+
+模型 C 为有符号加权 GCN。其两层图卷积分别汇总节点自身表示、正连接邻居信息和负连接邻居信息，并为三类信息学习不同线性映射。每层后使用 ReLU，训练时采用 dropout。第二层节点表示通过均值池化与最大池化获得图级表示，再与协变量拼接，经分类头输出 ASD 与对照的类别概率。隐藏维度为 32，dropout 为 0.35。GCN 以加权交叉熵训练，优化器为 AdamW，学习率为 $10^{-3}$，权重衰减为 $10^{-3}$。图卷积网络的邻居聚合思想与半监督图分类模型相关[8,9]。项目记录使用固定随机种子，并可自动选择 CUDA 或 CPU。
+
+\subsection{验证方案与数据泄漏控制}
+
+外层验证采用留一站点交叉验证（leave-one-site-out，LOSO）。每一轮将一个站点的所有受试者作为测试集，其余站点作为训练集，共 20 轮。外层测试站点不参与模型拟合或模型选择。对于 GCN，进一步在外层训练数据中按站点分组划出验证站点，以验证损失执行早停；确定训练轮数后重新初始化模型，并在全部外层训练站点上训练相应轮数，最后对留出站点预测。标准化参数仅由当前训练部分估计，再应用到对应验证或测试数据。站点编号不作为分类特征。每位受试者因此获得一次其未参与训练的折外预测。
+
+\subsection{变量与统计策略}
+
+主要自变量是模型类型及其输入信息。因变量为二分类诊断组别，ASD 记为 1，对照记为 0。协变量包括年龄、性别和平均帧位移。主要评价指标为汇总全部折外概率计算的 AUROC。该指标衡量随机抽取一名 ASD 与一名对照时，模型对 ASD 给出更高分数的概率，不依赖单一概率阈值。另报告平衡准确率、准确率、敏感度和特异度。平衡准确率为敏感度与特异度的算术平均。阈值相关指标采用项目实现中的 0.5 概率阈值。
+
+除总体汇总外，按留出站点报告样本量及相同分类指标，以展示站点间差异。当前汇总表提供点估计，未提供置信区间、显著性检验或多次随机种子重复结果，因此模型间差值不应被描述为统计显著。站点级 AUROC 在小样本站点上的不确定性较大，应结合各站点样本量解读。
+
+\section{实验结果}
+
+\subsection{总体折外分类表现}
+
+表 \ref{tab:metrics} 给出三种模型的总体折外结果。功能连接加协变量逻辑回归取得最高 AUROC（0.736）和平衡准确率（0.682），准确率为 0.685，敏感度为 0.643，特异度为 0.722。相较协变量逻辑回归，其 AUROC 高约 0.158，平衡准确率高约 0.134。该观察结果说明，在本次 LOSO 设置下，功能连接特征包含超出协变量基线的区分信息。
+
+有符号 GCN 的 AUROC 为 0.533，平衡准确率为 0.523，准确率为 0.520。其 AUROC 接近随机排序水平，且低于两种逻辑回归模型。GCN 敏感度为 0.566、特异度为 0.481，表现出对 ASD 较高的识别比例但对照识别能力有限。因而实验未支持“利用图结构的 GCN 优于传统连接特征分类器”这一预期。该结果并不证明 GCN 对脑网络任务普遍无效，只表明当前样本、图构建、模型容量和验证方案下未观察到优势。
+
+\begin{table}[H]
+\centering
+\caption{总体留一站点折外分类指标}
+\label{tab:metrics}
+\begin{tabular}{lrrrrr}
+\toprule
+模型 & AUROC & 平衡准确率 & 准确率 & 敏感度 & 特异度 \\
+\midrule
+协变量逻辑回归 & 0.578 & 0.548 & 0.557 & 0.434 & 0.662 \\
+功能连接+协变量逻辑回归 & \textbf{0.736} & \textbf{0.682} & \textbf{0.685} & 0.643 & \textbf{0.722} \\
+有符号 GCN & 0.533 & 0.523 & 0.520 & 0.566 & 0.481 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.62\linewidth]{figures/roc_oof.png}
+\caption{汇总折外预测的 ROC 曲线。曲线按所有留出站点受试者的折外概率汇总。}
+\label{fig:roc}
+\end{figure}
+
+\subsection{站点差异与连接模式图}
+
+不同留出站点的表现并不一致。项目的站点级结果表显示，功能连接模型在多个站点取得较高 AUROC，但部分站点的改善幅度有限，且个别小站点的估计波动明显。GCN 的站点级 AUROC 也有起伏，少数站点高于 0.5，另一些低于 0.5。整体汇总指标反映跨站点折外预测的综合情况，不能替代对站点异质性的检查。图 \ref{fig:site} 展示各站点 AUROC，横向比较时需同时注意站点样本量差异。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{figures/site_auc.png}
+\caption{各留出站点的 AUROC。虚线为随机排序基准 0.5。}
+\label{fig:site}
+\end{figure}
+
+项目还生成 ASD 与对照组平均 Fisher z 连接矩阵及其差值图，见图 \ref{fig:fc}. 热图坐标为 CC200 ROI 编号，项目中没有脑区解剖标签映射。因此这些图仅用于描述全矩阵连接模式，不能据此指认特定脑区或将差异直接解释为局部神经机制。当前报告中的热图是按诊断组均值汇总，未进行连接层面的多重比较推断。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{figures/mean_fc_by_group.png}
+\caption{ASD 与对照组平均 Fisher z 功能连接矩阵及组间差值。颜色表示相关方向与强度，坐标为 ROI 编号。}
+\label{fig:fc}
+\end{figure}
+
+\section{讨论}
+
+本实验的主要发现是功能连接加协变量的逻辑回归在当前跨站点验证中优于协变量基线及有符号 GCN。协变量模型的 AUROC 为 0.578，说明年龄、性别和平均帧位移单独提供的区分能力有限。加入 19,900 个连接特征后，AUROC 与平衡准确率均提高，提示全局连接模式可能携带额外的群体分类信息。这与连接组预测研究的基本思路相符，但不意味着存在一个稳定、特异且可用于个体识别的 ASD 生物标志物。当前分析仅比较预测表现，没有对单条连接进行统计推断，也未验证连接特征与诊断之间的因果关系。
+
+GCN 结果低于传统连接逻辑回归，可能涉及多个层面的原因。首先，样本量相对于图模型参数与个体差异较小，GCN 需要学习跨受试者共享的节点表示和图级决策边界。其次，固定 top-k 稀疏化压缩了边权信息，且阈值选择可能影响拓扑。再次，节点时序摘要可能不足以保留与诊断相关的时间动态和细粒度连接信息。最后，多站点之间的扫描设备、采集协议、年龄构成和诊断比例差异会造成分布偏移；留一站点评估让此类偏移直接反映在测试结果中。以上解释是待验证的假设，当前结果本身不能确定具体失败机制。
+
+站点级结果的重要性体现在总体指标背后的异质性。站点样本量范围为 11 至 172，较小站点的敏感度、特异度和 AUROC 可能对少数个体的预测变化十分敏感。合并所有折外预测计算的 pooled 指标相当于对受试者对进行汇总，样本量较大的站点会产生更大影响。因此，报告综合 AUROC 的同时呈现站点分层结果是必要的。若未来要比较模型，应进一步报告站点宏平均指标、按站点或受试者对进行适当重采样的置信区间，并考虑预先定义模型间比较策略。
+
+本项目与脑网络组课程的关联包括多个层次。CC200 图谱将脑区定义为节点，静息态相关定义有符号加权边，构成脑功能网络；连接矩阵的 Fisher 变换与稀疏化体现网络表示构造；GCN 将图邻接关系用于邻居信息聚合，再通过图级池化预测受试者组别；留一站点设计则把多中心数据异质性纳入泛化评估。实验还说明了网络模型的复杂度并不自动带来性能优势，模型评价必须结合合理基线、数据划分和外部环境变化。
+
+\subsection{局限性}
+
+本研究存在若干局限。第一，ABIDE I 是多中心便利样本，站点构成和诊断比例不均衡，结果未必可推广到其他队列或临床人群。第二，当前结果仅给出固定配置下的点估计，没有置信区间、重复随机种子或显著性检验，无法判断观察到的差距是否稳定。第三，模型比较依赖当前预处理流程、CC200 图谱、top-k=20 的图稀疏化和指定网络超参数，未开展系统的敏感性分析。第四，年龄、性别和平均帧位移虽被纳入模型，但仅通过协变量控制并不能完全消除混杂或站点相关偏差。第五，平均组连接热图是描述性图形，且缺乏解剖标签映射，不支持区域级结论。第六，阈值化分类指标受 0.5 阈值影响，未做概率校准评估。第七，实验研究的是诊断组别预测，不能推导个体临床诊断效能、病因或治疗效果。
+
+\subsection{后续展望}
+
+后续工作可从可复现性和科学解释两方面改进。其一，固定数据版本、软件环境、随机种子与代码提交，重复运行多组随机种子，报告均值、标准差或置信区间。其二，增加站点宏平均和分层 bootstrap 分析，并预先规定不同模型之间的比较方法。其三，系统比较不同脑图谱、相关估计、稀疏化策略和有/无全局信号回归预处理，避免只依赖单一建图参数。其四，探索站点效应校正、领域泛化或留多个站点测试，但须确保所有校正参数仅由训练数据估计。其五，针对 GCN 进行容量控制、邻接归一化与边权处理的消融实验，并以简单模型作为参照。其六，在具备明确脑区标签映射及独立验证队列后，再研究模型重要性是否稳定、是否具有神经解剖学解释。任何潜在应用结论都需要独立外部验证及临床效用评估。
+
+
+\section{结论}
+
+本实验基于 ABIDE I 中 871 名受试者的 CC200 静息态功能连接数据，采用留一站点交叉验证比较三类 ASD 与典型发育对照组分类模型。功能连接加协变量逻辑回归取得最高总体折外 AUROC（0.736）和平衡准确率（0.682），高于协变量逻辑回归。当前有符号 GCN 的 AUROC 为 0.533、平衡准确率为 0.523，没有显示出优于传统连接特征模型的跨站点表现。结果支持进一步研究功能连接的群体预测价值，也强调在多站点数据上需要检验站点异质性与外部泛化。由于结果缺少不确定性区间和独立队列验证，且来自单一数据集与固定模型配置，结论应限定于本次实验设置，不作因果或个体诊断解释。
+
+\section*{参考文献}
+\begin{enumerate}[label={[\arabic*]},leftmargin=2.2em]
+\item Di Martino A, et al. The autism brain imaging data exchange: towards a large-scale evaluation of the intrinsic brain architecture in autism. \textit{Molecular Psychiatry}. 2014;19:659--667. doi:10.1038/mp.2013.78.
+\item Di Martino A, et al. The Autism Brain Imaging Data Exchange: Towards a large-scale evaluation of the intrinsic brain architecture in autism. \textit{Molecular Psychiatry}. 2017;22:919--925. doi:10.1038/mp.2017.95.
+\item Abraham A, et al. Deriving reproducible biomarkers from multi-site resting-state data: An Autism-based example. \textit{NeuroImage}. 2017;147:736--745. doi:10.1016/j.neuroimage.2016.10.045.
+\item Craddock RC, et al. Imaging human connectomes at the macroscale. \textit{Nature Methods}. 2013;10:524--539. doi:10.1038/nmeth.2482.
+\item Power JD, et al. Spurious but systematic correlations in functional connectivity MRI networks arise from subject motion. \textit{NeuroImage}. 2012;59(3):2142--2154. doi:10.1016/j.neuroimage.2011.10.018.
+\item Van Dijk KRA, et al. The influence of head motion on intrinsic functional connectivity MRI. \textit{NeuroImage}. 2012;59(1):431--438. doi:10.1016/j.neuroimage.2011.07.044.
+\item Heinsfeld AS, et al. Identification of autism spectrum disorder using deep learning and the ABIDE dataset. \textit{NeuroImage: Clinical}. 2018;17:16--23. doi:10.1016/j.nicl.2017.08.017.
+\item Ktena SI, et al. Distance metric learning using graph convolutional networks: Application to functional brain networks. In: \textit{Medical Image Computing and Computer Assisted Intervention -- MICCAI 2017}. Lecture Notes in Computer Science. 2017;10435:640--647. doi:\nolinkurl{10.1007/978-3-319-66179-7_73}.
+\item Kipf TN, Welling M. Semi-Supervised Classification with Graph Convolutional Networks. In: \textit{Proceedings of ICLR}. 2017.
+\item Nilearn developers. \textit{fetch\_abide\_pcp: Fetch Preprocessed ABIDE dataset}. Nilearn documentation. \url{https://nilearn.github.io/stable/modules/generated/nilearn.datasets.fetch_abide_pcp.html}.
+\end{enumerate}
+
+\end{document}
