@@ -1,0 +1,33 @@
+{
+  "date": "2026-12-02T02:15:18.723332+00:00",
+  "seed": 42,
+  "seeds": [
+    42,
+    43,
+    44,
+    45,
+    46
+  ],
+  "n_seeds": 5,
+  "top_k": 20,
+  "batch_size": 32,
+  "max_epochs": 100,
+  "patience": 12,
+  "hidden_dim": 32,
+  "device": "cuda",
+  "python": "3.11.18",
+  "numpy": "2.4.6",
+  "pandas": "3.1.1",
+  "torch": "2.7.1+cu128",
+  "scikit_learn": "1.9.1",
+  "git_revision": "1438e99c99186a9d6ddd77773e9b394a4236eda9",
+  "subjects": 871,
+  "sites": 20,
+  "variants": {
+    "signed_gcn": "signed",
+    "no_message_passing": "none",
+    "positive_only_gcn": "positive_only",
+    "negative_only_gcn": "negative_only",
+    "unsigned_gcn": "unsigned"
+  }
+}
