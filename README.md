@@ -90,6 +90,14 @@ PLAN.md 包含研究设计、步骤、验收条件、结果清单和报告要求
 
 常用参数包括 --device auto/cuda/cpu、--batch-size 32、--max-epochs 100、--patience 12、--hidden-dim 32、--top-k 20 和 --seed 42。若找不到特征缓存，先运行 download_data.py。top-k 必须与生成缓存时一致。
 
+如需执行重复种子的 GCN 优势验证和消融实验，在常规评估之外增加 `--run-gcn-ablations`。默认使用从 `--seed` 开始的 5 个连续种子，可通过 `--n-seeds` 调整。
+
+    python -u train_model.py --data-dir data --output-dir outputs --device auto --run-gcn-ablations --n-seeds 5
+
+新增结果单独写入 `outputs/results/ablation_*.csv` 和 `ablation_config.json`，不会混入常规 GCN 训练日志。新增模型包括 signed GCN、关闭邻居消息的消融、仅正边、仅负边和基于合并绝对相关权重的无符号图。配对差异使用站点簇 bootstrap，重采样 2,000 次。该入口需要对每个站点、每个种子训练五个 GCN，正式运行前可先用较小的 `--max-epochs` 和 `--n-seeds 1` 检查流程。
+
+消融运行会打印总折数、种子与站点进度、当前 GCN 变体、早停验证轮次和每折耗时。训练进度每 10 个验证轮次刷新一次，便于确认任务仍在执行。
+
 训练结束后，最终模型保存在 outputs/models/signed_gcn.pt，交叉验证表格和图表保存在 outputs/results 和 outputs/figures。
 
 ### 3. 使用已训练模型进行预测
@@ -118,11 +126,19 @@ ABIDE 标记中 DX_GROUP 为 1 表示 ASD，为 2 表示典型发育对照。项
         summary_metrics.csv
         oof_predictions.csv
         gcn_training_by_site.csv
+        ablation_oof_predictions.csv
+        ablation_metrics_by_site.csv
+        ablation_summary.csv
+        ablation_training_by_site.csv
+        ablation_contrasts.csv
+        ablation_config.json
         predictions.csv
       figures/
         mean_fc_by_group.png
         roc_oof.png
         site_auc.png
+      ablation_site_metrics.png
+      ablation_contrasts.png
 
     data/processed/
       abide_cc200_graphs.npz

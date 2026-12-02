@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import random
+import json
+import platform
+import subprocess
+import time
 from pathlib import Path
 
 import matplotlib
@@ -25,8 +29,8 @@ from sklearn.preprocessing import StandardScaler
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from .data import ConnectomeDataset, N_ROIS, validate_dataset
-from .model import ConnectomeGCN
+from .data import ConnectomeDataset, N_ROIS, _normalize_adjacency, validate_dataset
+from .model import ConnectomeGCN, GraphMode
 
 
 def seed_everything(seed: int) -> None:
@@ -187,7 +191,19 @@ def _fit_gcn_for_site_fold(
     max_epochs: int,
     patience: int,
     hidden_dim: int,
+    graph_mode: GraphMode = "signed",
+    positive_adjacency: np.ndarray | None = None,
+    negative_adjacency: np.ndarray | None = None,
+    progress_label: str | None = None,
 ) -> tuple[np.ndarray, int, float]:
+    positive_adjacency = (
+        dataset.positive_adjacency
+        if positive_adjacency is None else positive_adjacency
+    )
+    negative_adjacency = (
+        dataset.negative_adjacency
+        if negative_adjacency is None else negative_adjacency
+    )
     splitter = GroupShuffleSplit(
         n_splits=1, test_size=0.20, random_state=seed
     )
@@ -225,8 +241,8 @@ def _fit_gcn_for_site_fold(
 
     train_loader = _make_loader(
         scaled_nodes[training_indices],
-        dataset.positive_adjacency[training_indices],
-        dataset.negative_adjacency[training_indices],
+        positive_adjacency[training_indices],
+        negative_adjacency[training_indices],
         scaled_covariates[training_indices],
         dataset.labels[training_indices],
         batch_size=batch_size,
@@ -235,8 +251,8 @@ def _fit_gcn_for_site_fold(
     )
     validation_loader = _make_loader(
         scaled_nodes[validation_indices],
-        dataset.positive_adjacency[validation_indices],
-        dataset.negative_adjacency[validation_indices],
+        positive_adjacency[validation_indices],
+        negative_adjacency[validation_indices],
         scaled_covariates[validation_indices],
         dataset.labels[validation_indices],
         batch_size=batch_size,
@@ -253,7 +269,7 @@ def _fit_gcn_for_site_fold(
     loss_function = nn.CrossEntropyLoss(
         weight=torch.tensor(class_weights, dtype=torch.float32, device=device)
     )
-    model = ConnectomeGCN(hidden_dim=hidden_dim).to(device)
+    model = ConnectomeGCN(hidden_dim=hidden_dim, graph_mode=graph_mode).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=1e-3, weight_decay=1e-3
     )
@@ -261,6 +277,7 @@ def _fit_gcn_for_site_fold(
     best_validation_loss = float("inf")
     best_epoch = 0
     epochs_without_improvement = 0
+    fit_started = time.perf_counter()
 
     for epoch in range(1, max_epochs + 1):
         model.train()
@@ -284,10 +301,24 @@ def _fit_gcn_for_site_fold(
         else:
             epochs_without_improvement += 1
 
+        if progress_label and (epoch % 10 == 0 or epoch == max_epochs):
+            elapsed = time.perf_counter() - fit_started
+            print(
+                f"{progress_label}: validation epoch {epoch}/{max_epochs}, "
+                f"best epoch {best_epoch}, elapsed {elapsed / 60:.1f} min",
+                flush=True,
+            )
+
         if epochs_without_improvement >= patience:
             break
 
     selected_epoch_count = max(best_epoch, 1)
+    if progress_label:
+        print(
+            f"{progress_label}: refitting on all outer-training sites "
+            f"for {selected_epoch_count} epochs",
+            flush=True,
+        )
     seed_everything(seed)
     all_training_nodes = dataset.node_features[outer_train].reshape(
         -1, dataset.node_features.shape[-1]
@@ -303,8 +334,8 @@ def _fit_gcn_for_site_fold(
     )
     full_train_loader = _make_loader(
         full_scaled_nodes[outer_train],
-        dataset.positive_adjacency[outer_train],
-        dataset.negative_adjacency[outer_train],
+        positive_adjacency[outer_train],
+        negative_adjacency[outer_train],
         full_scaled_covariates[outer_train],
         dataset.labels[outer_train],
         batch_size=batch_size,
@@ -322,7 +353,7 @@ def _fit_gcn_for_site_fold(
             full_class_weights, dtype=torch.float32, device=device
         )
     )
-    model = ConnectomeGCN(hidden_dim=hidden_dim).to(device)
+    model = ConnectomeGCN(hidden_dim=hidden_dim, graph_mode=graph_mode).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=1e-3, weight_decay=1e-3
     )
@@ -340,8 +371,8 @@ def _fit_gcn_for_site_fold(
 
     test_loader = _make_loader(
         full_scaled_nodes[outer_test],
-        dataset.positive_adjacency[outer_test],
-        dataset.negative_adjacency[outer_test],
+        positive_adjacency[outer_test],
+        negative_adjacency[outer_test],
         full_scaled_covariates[outer_test],
         dataset.labels[outer_test],
         batch_size=batch_size,
@@ -702,3 +733,336 @@ def run_experiment(
     print(f"Saved tables to {results_dir}")
     print(f"Saved figures to {figure_dir}")
     return summary_metrics
+
+
+GRAPH_VARIANTS: dict[str, GraphMode] = {
+    "signed_gcn": "signed",
+    "no_message_passing": "none",
+    "positive_only_gcn": "positive_only",
+    "negative_only_gcn": "negative_only",
+    "unsigned_gcn": "unsigned",
+}
+
+
+def _unsigned_adjacency_from_fc_edges(
+    fc_edges: np.ndarray, top_k: int
+) -> np.ndarray:
+    """Rebuild a single normalized |Pearson r| graph from cached Fisher-z edges."""
+    upper_i, upper_j = np.triu_indices(N_ROIS, k=1)
+    neighbors_per_node = min(max(int(top_k), 1), N_ROIS - 1)
+    graphs = np.zeros((len(fc_edges), N_ROIS, N_ROIS), dtype=np.float32)
+    for subject_index, edge_values in enumerate(fc_edges):
+        correlation = np.zeros((N_ROIS, N_ROIS), dtype=np.float32)
+        recovered = np.tanh(edge_values).astype(np.float32)
+        correlation[upper_i, upper_j] = recovered
+        correlation[upper_j, upper_i] = recovered
+        strongest = np.argpartition(
+            np.abs(correlation), -neighbors_per_node, axis=1
+        )[:, -neighbors_per_node:]
+        mask = np.zeros((N_ROIS, N_ROIS), dtype=bool)
+        mask[np.arange(N_ROIS)[:, None], strongest] = True
+        mask |= mask.T
+        np.fill_diagonal(mask, False)
+        graphs[subject_index] = _normalize_adjacency(
+            np.where(mask, np.abs(correlation), 0.0)
+        )
+    return graphs
+
+
+def _bootstrap_contrast(
+    labels: np.ndarray,
+    left: np.ndarray,
+    right: np.ndarray,
+    sites: np.ndarray,
+    metric: str,
+    repetitions: int = 2000,
+    seed: int = 2026,
+) -> tuple[float, float, float]:
+    site_values = np.unique(sites)
+    point_difference = (
+        _classification_metrics(labels, left)[metric]
+        - _classification_metrics(labels, right)[metric]
+    )
+    rng = np.random.default_rng(seed)
+    differences = []
+    for _ in range(repetitions):
+        sampled_sites = rng.choice(site_values, size=len(site_values), replace=True)
+        sampled_indices = np.concatenate(
+            [np.flatnonzero(sites == site) for site in sampled_sites]
+        )
+        differences.append(
+            _classification_metrics(labels[sampled_indices], left[sampled_indices])[metric]
+            - _classification_metrics(labels[sampled_indices], right[sampled_indices])[metric]
+        )
+    low, high = np.quantile(differences, [0.025, 0.975])
+    return float(point_difference), float(low), float(high)
+
+
+def run_gcn_ablation_experiment(
+    dataset: ConnectomeDataset,
+    output_dir: Path,
+    device_name: str = "auto",
+    batch_size: int = 32,
+    max_epochs: int = 100,
+    patience: int = 12,
+    hidden_dim: int = 32,
+    seed: int = 42,
+    n_seeds: int = 5,
+    top_k: int = 20,
+) -> pd.DataFrame:
+    """Run repeated, paired site-held-out GCN ablations and save their reports."""
+    if n_seeds < 1:
+        raise ValueError("n_seeds must be at least 1.")
+    if device_name == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(device_name)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but is unavailable.")
+    _validate_site_groups(dataset)
+    if top_k < 1 or top_k >= N_ROIS:
+        raise ValueError(f"top_k must be between 1 and {N_ROIS - 1}.")
+
+    results_dir = output_dir / "results"
+    figure_dir = output_dir / "figures"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    figure_dir.mkdir(parents=True, exist_ok=True)
+    outer_splits = list(LeaveOneGroupOut().split(
+        np.zeros(len(dataset.labels)), dataset.labels, groups=dataset.sites
+    ))
+    total_gcn_fits = n_seeds * len(outer_splits) * len(GRAPH_VARIANTS)
+    print(
+        f"Starting GCN ablations on {len(dataset.labels)} subjects across "
+        f"{len(outer_splits)} sites, {n_seeds} seeds, "
+        f"{total_gcn_fits} GCN fold fits on {device}.",
+        flush=True,
+    )
+    fc_features = np.column_stack([dataset.fc_edges, dataset.covariates])
+    unsigned_adjacency = _unsigned_adjacency_from_fc_edges(dataset.fc_edges, top_k)
+    prediction_rows: list[dict[str, object]] = []
+    site_metric_rows: list[dict[str, object]] = []
+    training_rows: list[dict[str, object]] = []
+    all_model_names = ["covariates_logistic", "fc_covariates_logistic", *GRAPH_VARIANTS]
+    completed_gcn_fits = 0
+    experiment_started = time.perf_counter()
+
+    for repeat_index in range(n_seeds):
+        repeat_seed = seed + repeat_index
+        print(
+            f"Starting ablation seed {repeat_seed} "
+            f"({repeat_index + 1}/{n_seeds}).",
+            flush=True,
+        )
+        for fold_number, (outer_train, outer_test) in enumerate(outer_splits, start=1):
+            site = str(dataset.sites[outer_test][0])
+            print(
+                f"Seed {repeat_seed}, site fold {fold_number}/{len(outer_splits)} "
+                f"({site}): fitting logistic baselines.",
+                flush=True,
+            )
+            baseline_probabilities = {
+                "covariates_logistic": _fit_logistic_model(
+                    dataset.covariates[outer_train], dataset.labels[outer_train],
+                    dataset.covariates[outer_test],
+                ),
+                "fc_covariates_logistic": _fit_logistic_model(
+                    fc_features[outer_train], dataset.labels[outer_train],
+                    fc_features[outer_test],
+                ),
+            }
+            for model_name, probabilities in baseline_probabilities.items():
+                metrics = _classification_metrics(dataset.labels[outer_test], probabilities)
+                site_metric_rows.append({
+                    "seed": repeat_seed, "repeat": repeat_index + 1,
+                    "fold": fold_number, "site": site, "model": model_name,
+                    "n": len(outer_test), **metrics,
+                })
+                for index, probability in zip(outer_test, probabilities):
+                    prediction_rows.append({
+                        "seed": repeat_seed, "repeat": repeat_index + 1,
+                        "fold": fold_number, "site": site,
+                        "subject_id": dataset.subject_ids[index], "model": model_name,
+                        "label": int(dataset.labels[index]), "probability": float(probability),
+                    })
+
+            for model_name, graph_mode in GRAPH_VARIANTS.items():
+                fold_seed = repeat_seed * 1000 + fold_number
+                seed_everything(fold_seed)
+                completed_gcn_fits += 1
+                fit_started = time.perf_counter()
+                progress_label = (
+                    f"GCN fit {completed_gcn_fits}/{total_gcn_fits} "
+                    f"seed {repeat_seed}, site {site}, model {model_name}"
+                )
+                print(f"Starting {progress_label}.", flush=True)
+                if graph_mode == "unsigned":
+                    positive, negative = unsigned_adjacency, np.zeros_like(unsigned_adjacency)
+                else:
+                    positive, negative = dataset.positive_adjacency, dataset.negative_adjacency
+                probabilities, best_epoch, validation_loss = _fit_gcn_for_site_fold(
+                    dataset, outer_train, outer_test, device, fold_seed, batch_size,
+                    max_epochs, patience, hidden_dim, graph_mode=graph_mode,
+                    positive_adjacency=positive, negative_adjacency=negative,
+                    progress_label=progress_label,
+                )
+                fit_elapsed = time.perf_counter() - fit_started
+                metrics = _classification_metrics(dataset.labels[outer_test], probabilities)
+                site_metric_rows.append({
+                    "seed": repeat_seed, "repeat": repeat_index + 1,
+                    "fold": fold_number, "site": site, "model": model_name,
+                    "n": len(outer_test), **metrics,
+                })
+                training_rows.append({
+                    "seed": repeat_seed, "repeat": repeat_index + 1,
+                    "fold": fold_number, "site": site, "model": model_name,
+                    "best_epoch": best_epoch,
+                    "best_validation_loss": validation_loss,
+                })
+                print(
+                    f"Completed {progress_label}: best epoch {best_epoch}, "
+                    f"validation loss {validation_loss:.4f}, "
+                    f"fit time {fit_elapsed / 60:.1f} min, "
+                    f"total elapsed {(time.perf_counter() - experiment_started) / 60:.1f} min.",
+                    flush=True,
+                )
+                for index, probability in zip(outer_test, probabilities):
+                    prediction_rows.append({
+                        "seed": repeat_seed, "repeat": repeat_index + 1,
+                        "fold": fold_number, "site": site,
+                        "subject_id": dataset.subject_ids[index], "model": model_name,
+                        "label": int(dataset.labels[index]), "probability": float(probability),
+                    })
+
+    predictions = pd.DataFrame(prediction_rows)
+    site_metrics = pd.DataFrame(site_metric_rows)
+    training = pd.DataFrame(training_rows)
+    expected_rows = len(dataset.labels) * n_seeds * len(all_model_names)
+    if len(predictions) != expected_rows or not np.isfinite(predictions["probability"]).all():
+        raise RuntimeError("Ablation predictions are incomplete or non-finite.")
+    prediction_counts = predictions.groupby(
+        ["seed", "model", "subject_id"], observed=True
+    ).size()
+    if len(prediction_counts) != expected_rows or not prediction_counts.eq(1).all():
+        raise RuntimeError("Each subject must have one OOF prediction per seed and model.")
+    expected_site_rows = len(outer_splits) * n_seeds * len(all_model_names)
+    expected_training_rows = len(outer_splits) * n_seeds * len(GRAPH_VARIANTS)
+    if len(site_metrics) != expected_site_rows or len(training) != expected_training_rows:
+        raise RuntimeError("Ablation site metrics or training logs are incomplete.")
+    if ((predictions["probability"] < 0) | (predictions["probability"] > 1)).any():
+        raise RuntimeError("Ablation probabilities must be in [0, 1].")
+    predictions.to_csv(results_dir / "ablation_oof_predictions.csv", index=False)
+    site_metrics.to_csv(results_dir / "ablation_metrics_by_site.csv", index=False)
+    training.to_csv(results_dir / "ablation_training_by_site.csv", index=False)
+
+    averaged = predictions.groupby(["subject_id", "model"], as_index=False).agg(
+        label=("label", "first"), probability=("probability", "mean"), site=("site", "first")
+    )
+    summary_rows = []
+    for model_name in all_model_names:
+        model_predictions = averaged[averaged.model == model_name]
+        values = _classification_metrics(
+            model_predictions.label.to_numpy(), model_predictions.probability.to_numpy()
+        )
+        seed_aucs = []
+        for repeat_seed in range(seed, seed + n_seeds):
+            rows = predictions[(predictions.model == model_name) & (predictions.seed == repeat_seed)]
+            seed_aucs.append(_classification_metrics(rows.label.to_numpy(), rows.probability.to_numpy())["auroc"])
+        site_values = site_metrics[site_metrics.model == model_name].groupby("site")
+        site_auroc = site_values.auroc.mean().mean()
+        site_balanced = site_values.balanced_accuracy.mean().mean()
+        summary_rows.append({
+            "model": model_name, "n_subjects": len(dataset.labels),
+            "n_sites": len(np.unique(dataset.sites)),
+            "seed_mean_auroc": float(np.mean(seed_aucs)),
+            "seed_std_auroc": float(np.std(seed_aucs, ddof=1)) if len(seed_aucs) > 1 else 0.0,
+            "pooled_auroc": values["auroc"], "macro_site_auroc": float(site_auroc),
+            "pooled_balanced_accuracy": values["balanced_accuracy"],
+            "macro_site_balanced_accuracy": float(site_balanced),
+            "accuracy": values["accuracy"], "sensitivity": values["sensitivity"],
+            "specificity": values["specificity"],
+        })
+    summary = pd.DataFrame(summary_rows)
+    summary.to_csv(results_dir / "ablation_summary.csv", index=False)
+
+    contrasts = []
+    averaged_by_model = {
+        name: averaged[averaged.model == name].set_index("subject_id").loc[dataset.subject_ids]
+        for name in all_model_names
+    }
+    for left_name, right_name in (
+        ("signed_gcn", "fc_covariates_logistic"),
+        ("signed_gcn", "no_message_passing"),
+        ("signed_gcn", "positive_only_gcn"),
+        ("signed_gcn", "negative_only_gcn"),
+        ("signed_gcn", "unsigned_gcn"),
+    ):
+        for metric in ("auroc", "balanced_accuracy"):
+            difference, low, high = _bootstrap_contrast(
+                dataset.labels,
+                averaged_by_model[left_name].probability.to_numpy(),
+                averaged_by_model[right_name].probability.to_numpy(),
+                dataset.sites, metric,
+            )
+            contrasts.append({
+                "model_a": left_name, "model_b": right_name, "metric": metric,
+                "difference": difference, "ci_95_low": low, "ci_95_high": high,
+                "bootstrap_repetitions": 2000,
+            })
+    contrast_table = pd.DataFrame(contrasts)
+    contrast_table.to_csv(results_dir / "ablation_contrasts.csv", index=False)
+
+    site_plot = site_metrics.groupby(["site", "model"], as_index=False).auroc.mean()
+    pivot = site_plot.pivot(index="site", columns="model", values="auroc")
+    axis = pivot.plot(kind="bar", figsize=(15, 6), width=0.85)
+    axis.set_ylim(0, 1); axis.set_ylabel("AUROC"); axis.set_xlabel("Held-out site")
+    axis.set_title("Repeated site-held-out AUROC by model")
+    axis.figure.tight_layout(); axis.figure.savefig(figure_dir / "ablation_site_metrics.png", dpi=180)
+    plt.close(axis.figure)
+    auc_contrasts = contrast_table[contrast_table.metric == "auroc"]
+    figure, axis = plt.subplots(figsize=(9, 5))
+    positions = np.arange(len(auc_contrasts))
+    axis.errorbar(
+        auc_contrasts.difference, positions,
+        xerr=np.vstack([
+            auc_contrasts.difference - auc_contrasts.ci_95_low,
+            auc_contrasts.ci_95_high - auc_contrasts.difference,
+        ]), fmt="o", capsize=4,
+    )
+    axis.axvline(0, color="gray", linestyle="--")
+    axis.set_yticks(positions, [f"{row.model_a} − {row.model_b}" for row in auc_contrasts.itertuples()])
+    axis.set_xlabel("Δ AUROC (95% site-cluster bootstrap CI)")
+    figure.tight_layout(); figure.savefig(figure_dir / "ablation_contrasts.png", dpi=180)
+    plt.close(figure)
+
+    try:
+        revision = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=Path(__file__).resolve().parents[2],
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        revision = None
+    import sklearn
+
+    configuration = {
+        "date": pd.Timestamp.now(tz="UTC").isoformat(), "seed": seed,
+        "seeds": list(range(seed, seed + n_seeds)), "n_seeds": n_seeds,
+        "top_k": top_k, "batch_size": batch_size, "max_epochs": max_epochs,
+        "patience": patience, "hidden_dim": hidden_dim, "device": str(device),
+        "python": platform.python_version(), "numpy": np.__version__,
+        "pandas": pd.__version__, "torch": torch.__version__,
+        "scikit_learn": sklearn.__version__, "git_revision": revision,
+        "subjects": len(dataset.labels), "sites": len(np.unique(dataset.sites)),
+        "variants": GRAPH_VARIANTS,
+    }
+    (results_dir / "ablation_config.json").write_text(
+        json.dumps(configuration, indent=2), encoding="utf-8"
+    )
+    print(
+        f"Saved repeated GCN ablation results to {results_dir}. "
+        f"Total elapsed {(time.perf_counter() - experiment_started) / 60:.1f} min.",
+        flush=True,
+    )
+    return summary

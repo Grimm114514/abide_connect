@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+GraphMode = Literal[
+    "signed", "none", "positive_only", "negative_only", "unsigned"
+]
 
 
 class SignedGraphConvolution(nn.Module):
@@ -40,8 +46,19 @@ class ConnectomeGCN(nn.Module):
         covariate_dim: int = 3,
         hidden_dim: int = 32,
         dropout: float = 0.35,
+        graph_mode: GraphMode = "signed",
     ) -> None:
         super().__init__()
+        valid_modes = {
+            "signed",
+            "none",
+            "positive_only",
+            "negative_only",
+            "unsigned",
+        }
+        if graph_mode not in valid_modes:
+            raise ValueError(f"Unsupported graph mode: {graph_mode}")
+        self.graph_mode = graph_mode
         self.dropout = dropout
         self.graph_conv1 = SignedGraphConvolution(node_feature_dim, hidden_dim)
         self.graph_conv2 = SignedGraphConvolution(hidden_dim, hidden_dim)
@@ -59,6 +76,9 @@ class ConnectomeGCN(nn.Module):
         negative_adjacency: torch.Tensor,
         covariates: torch.Tensor,
     ) -> torch.Tensor:
+        positive_adjacency, negative_adjacency = self._select_graph_channels(
+            positive_adjacency, negative_adjacency
+        )
         hidden = self.graph_conv1(
             node_features, positive_adjacency, negative_adjacency
         )
@@ -75,3 +95,21 @@ class ConnectomeGCN(nn.Module):
             [pooled_mean, pooled_max, covariates], dim=1
         )
         return self.classifier(graph_features)
+
+    def _select_graph_channels(
+        self,
+        positive_adjacency: torch.Tensor,
+        negative_adjacency: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.graph_mode == "none":
+            return (
+                torch.zeros_like(positive_adjacency),
+                torch.zeros_like(negative_adjacency),
+            )
+        if self.graph_mode == "positive_only":
+            return positive_adjacency, torch.zeros_like(negative_adjacency)
+        if self.graph_mode == "negative_only":
+            return torch.zeros_like(positive_adjacency), negative_adjacency
+        if self.graph_mode == "unsigned":
+            return positive_adjacency, torch.zeros_like(negative_adjacency)
+        return positive_adjacency, negative_adjacency

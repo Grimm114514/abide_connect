@@ -27,13 +27,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hidden-dim", type=int, default=32)
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--run-gcn-ablations", action="store_true",
+        help="Run repeated site-held-out GCN ablation experiments.",
+    )
+    parser.add_argument(
+        "--n-seeds", type=int, default=5,
+        help="Number of fixed random seeds for the GCN ablation experiment.",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     from abide_gcn.data import load_cache
-    from abide_gcn.experiment import run_experiment, train_final_gcn
+    from abide_gcn.experiment import (
+        run_experiment,
+        run_gcn_ablation_experiment,
+        train_final_gcn,
+    )
 
     cache_path = args.data_dir / "processed" / "abide_cc200_graphs.npz"
     if not cache_path.exists():
@@ -51,6 +63,20 @@ def main() -> None:
         hidden_dim=args.hidden_dim,
         seed=args.seed,
     )
+
+    if args.run_gcn_ablations:
+        run_gcn_ablation_experiment(
+            dataset=dataset,
+            output_dir=args.output_dir,
+            device_name=args.device,
+            batch_size=args.batch_size,
+            max_epochs=args.max_epochs,
+            patience=args.patience,
+            hidden_dim=args.hidden_dim,
+            seed=args.seed,
+            n_seeds=args.n_seeds,
+            top_k=args.top_k,
+        )
 
     training_log = pd.read_csv(args.output_dir / "results" / "gcn_training_by_site.csv")
     selected_epochs = max(1, int(np.median(training_log["best_epoch"])))
